@@ -727,6 +727,18 @@ class DatasetConfig(NameSchemeDependent):
 
         return data
 
+    @model_validator(mode='after')
+    def inherit_append_path(self) -> Self:
+        """Ensure that entries inherit the append_path when they don't set it.
+
+        A find/ignore entry that completely omits 'append_path' should inherit
+        the top level one (if one has been set).
+        """
+        for item in (*self.find, *self.ignore):
+            if 'append_path' not in item.model_fields_set:
+                item.append_path = [list(level) for level in self.append_path]
+        return self
+
 
 ##########################################################################
 #### Everything from here down is temporary garbage
@@ -1030,20 +1042,20 @@ def pydantic_load(ds_conf):
 class TreeNode:
     """A node representing a regex that may match a file or directory.
     """
-    regex: TemplatedRegex
+    regex: TemplatedRegex | None = None
     # Represents the matched configuration entry
     # When config != None and children != [] you have a timepoint_dir that
     # must be saved in the database
-    config: FileSystemItem = None
+    config: FileSystemItem | None = None
     # When set, indicates dirs matching its regex are a 'timepoint' directory
     # These are 'leafy'. They must be saved to the database, but also have
     # children (files and other subdirs) that must be explored later.
-    is_tp_dir: bool = False
-    children: list[TreeNode] = field(default_factory=list)
+    # is_tp_dir: bool = False
+    children: dict[TemplatedRegex, 'TreeNode'] = field(default_factory=dict)
+    # children: list['TreeNode'] = field(default_factory=list)
 
     def __repr__(self):
         return f"<TreeNode {self.regex.pattern}>"
-
 
 from copy import deepcopy
 
@@ -1100,9 +1112,13 @@ def make_tree_nodes(conf_entry):
         # Base case. Make a child node for each pattern
         if conf_entry.label == 'timepoint_dir':
             is_tp = True
-            children = []
+            children = {}
             for entry in conf_entry.children:
-                children.extend(make_tree_nodes(entry))
+                # Prevent duplication when collecting the contents of
+                # timepoint dirs
+                for sub_tree in make_tree_nodes(entry):
+                    children.setdefault(sub_tree.regex, []).append(sub_tree)
+            children = list(children.values())
         else:
             is_tp = False
             children = []
@@ -1138,3 +1154,66 @@ def make_tree_nodes(conf_entry):
         )
 
     return list(items.values())
+
+###### From here down is still junk, but less so.
+
+def test_sort_nodes(ds_conf: DatasetConfig) -> tuple[list, list]:
+    """Sort items in dataset config into top level and nested items.
+    """
+    files = deepcopy(ds_conf.find)
+    files.extend(deepcopy(ds_conf.ignore))
+    tp_dir = deepcopy(ds_conf.timepoint_dir)
+
+    if not tp_dir:
+        # If there aren't any timepoint dirs collected then all items are
+        # 'top level'
+        return files, []
+
+    top_level = [tp_dir]
+    nested = []
+    for item in files:
+        if item.scope == 'dataset' or item.stray_file == True:
+            top_level.append(item)
+        else:
+            nested.append(item)
+
+    return top_level, nested
+
+
+def test_build_tree(items, children=None):
+    """Take a list of FileSystemItem and return a tree representation.
+
+    If this is a timepoint dir it may have children nested within it.
+    """
+    files = {}
+    dirs = {}
+
+    for entry in items:
+        if entry.append_path == []:
+            if isinstance(entry, TimepointDir) and children:
+                for alt_pattern in entry.patterns:
+                    subtree = test_build_tree(children)
+                    subtree['timepoint'] = entry
+                    files[alt_pattern] = subtree
+            else:
+                for regex in entry.patterns:
+                    if regex in files:
+                        raise Exception(f'Duplicate file entry found: {regex}')
+                    files[regex] = entry
+            continue
+
+        # Gather all directory entries before you recurse to catch
+        # redundancies
+        current_dir, *remaining = entry.append_path
+        entry.append_path = remaining
+        for alt_pattern in current_dir:
+            dirs.setdefault(alt_pattern, []).append(entry)
+
+    final_dirs = {}
+    for pattern, entries in dirs.items():
+        node = test_build_tree(entries, children=children)
+        final_dirs[pattern] = node
+
+    return {'items': files, 'dirs': final_dirs}
+
+
