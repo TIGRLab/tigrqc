@@ -1180,40 +1180,86 @@ def test_sort_nodes(ds_conf: DatasetConfig) -> tuple[list, list]:
     return top_level, nested
 
 
-def test_build_tree(items, children=None):
+# def test_build_tree(items, children=None):
+#     """Take a list of FileSystemItem and return a tree representation.
+
+#     If this is a timepoint dir it may have children nested within it.
+#     """
+#     files = {}
+#     dirs = {}
+
+#     for entry in items:
+#         if entry.append_path == []:
+#             if isinstance(entry, TimepointDir) and children:
+#                 for alt_pattern in entry.patterns:
+#                     subtree = test_build_tree(children)
+#                     subtree['timepoint'] = entry
+#                     files[alt_pattern] = subtree
+#             else:
+#                 for regex in entry.patterns:
+#                     if regex in files:
+#                         raise Exception(f'Duplicate file entry found: {regex}')
+#                     files[regex] = entry
+#             continue
+
+#         # Gather all directory entries before you recurse to catch
+#         # redundancies
+#         current_dir, *remaining = entry.append_path
+#         entry.append_path = remaining
+#         for alt_pattern in current_dir:
+#             dirs.setdefault(alt_pattern, []).append(entry)
+
+#     final_dirs = {}
+#     for pattern, entries in dirs.items():
+#         node = test_build_tree(entries, children=children)
+#         final_dirs[pattern] = node
+
+#     return {'items': files, 'dirs': final_dirs}
+
+@dataclass
+class DirNode:
+    """Holds the configuration for items accepted within a directory.
+    """
+    # When true, means this dir is a timepoint dir and should be saved to
+    # the database (all items within it should be assoc. with it also.)
+    timepoint: TimepointDir | None = None
+    files: dict[re.Pattern, FileSystemItem] = field(default_factory=dict)
+    dirs: dict[re.Pattern, 'DirNode'] = field(default_factory=dict)
+
+
+def test_build_nodes(items, children=None):
     """Take a list of FileSystemItem and return a tree representation.
 
     If this is a timepoint dir it may have children nested within it.
     """
     files = {}
     dirs = {}
+    final_dirs = {}
 
     for entry in items:
         if entry.append_path == []:
             if isinstance(entry, TimepointDir) and children:
+                # Only build the subtree once (since all will be the same)
+                subdir = test_build_nodes(children)
+                subdir.timepoint = entry
                 for alt_pattern in entry.patterns:
-                    subtree = test_build_tree(children)
-                    subtree['timepoint'] = entry
-                    files[alt_pattern] = subtree
+                    final_dirs[alt_pattern] = subdir
             else:
                 for regex in entry.patterns:
-                    if regex in files:
-                        raise Exception(f'Duplicate file entry found: {regex}')
                     files[regex] = entry
             continue
 
         # Gather all directory entries before you recurse to catch
         # redundancies
         current_dir, *remaining = entry.append_path
+        # Deep copy to avoid affecting other branches of tree
+        entry = deepcopy(entry)
         entry.append_path = remaining
         for alt_pattern in current_dir:
             dirs.setdefault(alt_pattern, []).append(entry)
 
-    final_dirs = {}
     for pattern, entries in dirs.items():
-        node = test_build_tree(entries, children=children)
-        final_dirs[pattern] = node
+        subdir = test_build_nodes(entries, children=children)
+        final_dirs[pattern] = subdir
 
-    return {'items': files, 'dirs': final_dirs}
-
-
+    return DirNode(files=files, dirs=final_dirs)
