@@ -1263,3 +1263,106 @@ def test_build_nodes(items, children=None):
         final_dirs[pattern] = subdir
 
     return DirNode(files=files, dirs=final_dirs)
+
+from pathlib import Path
+
+
+@dataclass
+class MatchedItem:
+    path: Path
+    conf: FileSystemItem
+    fields: dict[str, str]
+    # Only applies if the matched item is a timepoint dir
+    children: list['MatchedItem'] = field(default_factory=list)
+
+
+@dataclass
+class InvalidItem:
+    path: Path
+    msg: str
+
+
+def find_match(item, conf_dict, collected=None):
+    """See if an item matches at the current directory level.
+
+    conf_dict is a 'files' or 'dirs' dictionary from a DirNode at the right
+    directory level.
+    """
+    collected = collected or {}
+
+    for regex in conf_dict:
+        match = regex.match(item.name)
+        if match:
+            # Exit on first match
+            return MatchedItem(
+                path=item,
+                conf=conf_dict[regex],
+                fields={**collected, **match.groupdict()},
+            )
+    # Doesn't match any config entry
+    return None
+
+
+def scan_data_dir(data_dir, conf_tree, collected=None, strict=True):
+    """Read a dataset directory and report/save items based on configuration.
+
+    Adapted from parse_data.parse_tree_source
+    """
+    collected = collected or {}
+    matches = []
+    fails = []
+
+    for item in data_dir.iterdir():
+        if item.is_file():
+            found = find_match(item, conf_tree.files, collected)
+            if found:
+                if found.conf.label != 'ignore':
+                    matches.append(found)
+            elif strict:
+                fails.append(
+                    InvalidItem(item, 'File does not match configuration')
+                )
+            continue
+
+        # Is a directory. If it's a timepoint dir, the path must be
+        # saved and all files inside it have to be associated with it.
+        matched = None
+        for regex in conf_tree.dirs:
+            matched = regex.match(item.name)
+            if matched:
+                break
+
+        if not matched:
+            if strict:
+                fails.append(
+                    InvalidItem(item, 'Directory not recognized')
+                )
+            continue
+
+        subtree = conf_tree.dirs[matched.re]
+        fields={**collected, **matched.groupdict()}
+        sub_matches, sub_fails = scan_data_dir(
+            item,
+            subtree,
+            fields,
+            strict
+        )
+
+        if subtree.timepoint:
+            # Save the timepoint dir and associate items in the subtree
+            # with the directory
+            matches.append(
+                MatchedItem(
+                    path=item,
+                    conf=subtree.timepoint,
+                    fields=fields,
+                    children=sub_matches,
+                )
+            )
+        else:
+            matches.extend(sub_matches)
+
+        fails.extend(sub_fails)
+
+    return matches, fails
+
