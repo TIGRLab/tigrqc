@@ -61,3 +61,6 @@ find:
       pattern: '.*.png'
 
 
+ignore:
+    - append_path: []
+      pattern: 'second_tp_bad_file.txt'

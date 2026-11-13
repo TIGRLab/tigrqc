@@ -712,6 +712,8 @@ class DatasetConfig(NameSchemeDependent):
     find: list[FileSystemItem] = Field(min_length=1)
     ignore: list[IgnoreFileSystemItem] = Field(default_factory=list)
     post_processors: list[PostProcessorConfig] = Field(default_factory=list)
+    # Sorted post_processors by scope, for convenience sake
+    _keyed_processors: dict[str, list[PostProcessorConfig]] = PrivateAttr()
 
     @model_validator(mode='before')
     @classmethod
@@ -738,6 +740,21 @@ class DatasetConfig(NameSchemeDependent):
             if 'append_path' not in item.model_fields_set:
                 item.append_path = [list(level) for level in self.append_path]
         return self
+
+    @model_validator(mode='after')
+    def sort_processors_by_scope(self) -> Self:
+        """Organize the defined post processors by their scope.
+        """
+        processors = {}
+        for item in self.post_processors:
+            processors.setdefault(item.scope, []).append(item)
+        self._keyed_processors = processors
+        return self
+
+    def get_processors(self, scope: str) -> list[PostProcessorConfig]:
+        """Get a list of all processors that apply to a specific scope.
+        """
+        return self._keyed_processors.get(scope, [])
 
 
 ##########################################################################

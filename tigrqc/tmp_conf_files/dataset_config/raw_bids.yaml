@@ -48,23 +48,21 @@ post_processors:
     # and finding the correct parent dir.
     # Maybe this is better as a post-processing step...
     - use: validate_bids_dir_structure
-      scope:
-        - timepoint_dir
+      scope: timepoint
       args:
         # Continue processing sessions even if bad directories / mix of datatype
         # and sessions exist
         pass_sessions: True
       # This is probably not needed actually
-      fail_message: >
-        'Invalid bids folder structure.'
+      # fail_message: >
+      #   'Invalid bids folder structure.'
 
-    - use: validate_series_outputs
-      scope:
-        - series
-      args:
-        group_by: ['fname']
-        required_labels: ['raw_scan', 'sidecar']
-        share_fields: ['series', 'description']
+    # - use: validate_series_outputs
+    #   scope: series
+    #   args:
+    #     group_by: ['fname']
+    #     required_labels: ['raw_scan', 'sidecar']
+    #     share_fields: ['series', 'description']
     # - use: validate_nifti_and_sidecar_exist_per_series
     #   group_by: file_name
 
