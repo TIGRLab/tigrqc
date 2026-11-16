@@ -1291,6 +1291,9 @@ class MatchedItem:
     fields: dict[str, str]
     # Only applies if the matched item is a timepoint dir
     children: list['MatchedItem'] = field(default_factory=list)
+    # If this is a timepoint, it may contain files/dirs that are incorrect
+    # and the errors should be associated with it.
+    errors: list['InvalidItem'] = field(default_factory=list)
 
 
 @dataclass
@@ -1374,12 +1377,12 @@ def scan_data_dir(data_dir, conf_tree, collected=None, strict=True):
                     conf=subtree.timepoint,
                     fields=fields,
                     children=sub_matches,
+                    errors=sub_fails,
                 )
             )
         else:
             matches.extend(sub_matches)
-
-        fails.extend(sub_fails)
+            fails.extend(sub_fails)
 
     return matches, fails
 
