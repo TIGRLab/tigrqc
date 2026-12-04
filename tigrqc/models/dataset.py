@@ -1,88 +1,323 @@
-"""Database models and relations for individual collections of data.
-
-Each dataset is owned by a 'Project' and will contain files which
-belong to 'Sessions'/'Subjects' also owned by the 'Project'.
+"""Database models and relations for individual data collections.
 """
-import enum
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import (Boolean, DateTime, Enum, ForeignKey,
+from sqlalchemy import (JSON, Boolean, DateTime, ForeignKey,
                         ForeignKeyConstraint, Integer, String,
                         UniqueConstraint, func)
-from sqlalchemy.ext.associationproxy import AssociationProxy, association_proxy
-from sqlalchemy.orm import (Mapped, attribute_keyed_dict, mapped_column,
-                            relationship)
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from tigrqc.extensions import db
+from tigrqc.load_data.config_validators import DatasetConfig, NameScheme
 from tigrqc.models.mixins import TableMixin
-from tigrqc.models.types import PaddedNumType, PathType
+from tigrqc.models.types import PathType
 
 if TYPE_CHECKING:
     from flask_sqlalchemy.model import Model
 
-    from tigrqc.models.project import Project, ProjectSite, Site
+    from tigrqc.models import Project
 else:
     Model = db.Model
 
 
-class Dataset(TableMixin, Model):
-    """A collection of input files associated with a project.
+class NameSchemeType(TableMixin, Model):
+    """Describes name schemes that may be used by source dirs.
+    """
+    __tablename__ = 'name_scheme_types'
 
-    Attributes:
-        id: The unique ID for this data collection.
-        # path: The path to the files on the server's file system.
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    nickname: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        unique=True,
+    )
+    description: Mapped[str] = mapped_column(String(128))
+    config: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+
+    dataset_types: Mapped[list['DatasetType']] = relationship(
+        'DatasetType',
+        back_populates='name_scheme',
+        cascade='all, delete-orphan',
+        passive_deletes=True,
+    )
+    source_dirs: Mapped['SourceDir'] = relationship(
+        'SourceDir',
+        back_populates='name_scheme',
+        cascade='all, delete-orphan',
+        passive_deletes=True,
+    )
+
+    def get_config(self) -> NameScheme:
+        """Get the pydantic validated/normalized config.
+        """
+        return NameScheme(**self.config)
+
+    def __repr__(self):
+        return f'<NameSchemeType {self.id}: {self.nickname}>'
+
+
+class DatasetType(TableMixin, Model):
+    """Describes how to read a type of dataset into the database.
+    """
+    __tablename__ = 'dataset_types'
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name_scheme_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey('name_scheme_types.id', ondelete='CASCADE'),
+        nullable=False,
+    )
+    nickname: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        unique=True,
+    )
+    description: Mapped[str] = mapped_column(String(128))
+    config: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+
+    name_scheme: Mapped['NameSchemeType'] = relationship(
+        'NameSchemeType',
+        back_populates='dataset_types',
+    )
+    datasets: Mapped[list['Dataset']] = relationship(
+        'Dataset',
+        back_populates='dataset_type',
+        cascade='all, delete-orphan',
+        passive_deletes=True,
+        overlaps='datasets, source_dir',
+    )
+
+    __table_args__ = (
+        # logically redundant, but needed to create the overlapping
+        # foreign key in Datasets table
+        UniqueConstraint(
+            'id',
+            'name_scheme_id',
+            name='uq_id_and_name_scheme_id_for_dataset_types',
+        ),
+    )
+
+    def get_config(self) -> DatasetConfig:
+        """Get the pydantic validated / normalized config.
+        """
+        return DatasetConfig.load(self.config, self.name_scheme.get_config())
+
+    def __repr__(self):
+        return f'<DatasetType {self.id}: {self.nickname}>'
+
+
+class SourceDir(TableMixin, Model):
+    """A directory that can be used by datasets.
+    """
+    __tablename__ = 'source_dirs'
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name_scheme_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey('name_scheme_types.id', ondelete='CASCADE'),
+        nullable=False,
+    )
+    path: Mapped[Path] = mapped_column(PathType, nullable=False, unique=True)
+
+    name_scheme: Mapped['NameSchemeType'] = relationship(
+        'NameSchemeType',
+        back_populates='source_dirs',
+    )
+    files: Mapped['File'] = relationship(
+        'File',
+        back_populates='source_dir',
+        cascade='all, delete-orphan',
+        passive_deletes=True,
+    )
+    datasets: Mapped[list['Dataset']] = relationship(
+        'Dataset',
+        back_populates='source_dir',
+        cascade='all, delete-orphan',
+        passive_deletes=True,
+        overlaps='datasets, dataset_type',
+    )
+
+    __table_args__ = (
+        # logically redundant, but needed to create the overlapping
+        # foreign key in Datasets table
+        UniqueConstraint(
+            'id',
+            'name_scheme_id',
+            name='uq_id_and_name_scheme_id_for_source_dirs',
+        ),
+    )
+
+    def __repr__(self):
+        return f'<SourceDir {self.id}: {self.path}>'
+
+
+class File(TableMixin, Model):
+    """A file discovered within a dataset directory.
+
+    The path should be relative to its parent source dir (in case the storage
+    location is modified).
+    """
+    __tablename__ = 'files'
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    source_dir_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey('source_dirs.id', ondelete='CASCADE'),
+        nullable=False,
+    )
+    relative_path: Mapped[Path] = mapped_column(
+        PathType,
+        nullable=False,
+        unique=True,
+    )
+
+    source_dir: Mapped['SourceDir'] = relationship(
+        'SourceDir',
+        back_populates='files',
+    )
+    datasets: Mapped[list['DatasetFile']] = relationship(
+        'DatasetFile',
+        back_populates='file',
+        overlaps='dataset, files',
+    )
+
+    __table_args__ = (
+        # Logically redundant but needed for DatasetFile comp. ForeignKey
+        UniqueConstraint(
+            'id',
+            'source_dir_id',
+            name='uq_file_id_and_source_dir_id_for_files',
+        ),
+    )
+
+    @property
+    def full_path(self):
+        """Return the absolute path to this file.
+        """
+        return self.source_dir.path / self.relative_path
+
+    def __repr__(self):
+        return f'<File {self.id}: {self.relative_path}>'
+
+
+class Dataset(TableMixin, Model):
+    """A collection of items read from a SourceDir based on a Config file.
     """
     __tablename__ = 'datasets'
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    source_dir_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    name_scheme_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    dataset_type_id: Mapped[int] = mapped_column(Integer, nullable=False)
     project_id: Mapped[str] = mapped_column(
         String(32),
         ForeignKey('projects.id', ondelete='CASCADE'),
-        nullable=False
+        nullable=False,
     )
-    # path: Mapped[Path] = mapped_column(PathType, nullable=False)
-    # name_type: Mapped[str] = mapped_column(
-    #     String(12), ForeignKey('name_schemes.id'), nullable=False
-    # )
-    data_type: Mapped[str] = mapped_column(
-        String(12), ForeignKey('dataset_types.id'), nullable=False
+    nickname: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+    )
+    description: Mapped[str | None] = mapped_column(String(128))
+    date_added: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),  # pylint: disable=not-callable
+        nullable=False,
+    )
+    last_checked: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),  # pylint: disable=not-callable
+        onupdate=func.now(),  # pylint: disable=not-callable
+        nullable=False,
     )
 
-    project: Mapped['Project'] = relationship(
-        'Project', back_populates='datasets'
-    )
-    source_dirs: Mapped[list['SourceDir']] = relationship(
+    source_dir: Mapped['SourceDir'] = relationship(
         'SourceDir',
+        back_populates='datasets',
+        overlaps='datasets, dataset_type',
+    )
+    dataset_type: Mapped['DatasetType'] = relationship(
+        'DatasetType',
+        back_populates='datasets',
+        overlaps='datasets, source_dir',
+    )
+    project: Mapped['Project'] = relationship(
+        'Project',
+        back_populates='datasets',
+    )
+    subsets: Mapped[list['DatasetSubset']] = relationship(
+        'DatasetSubset',
         back_populates='dataset',
-        cascade='all, delete',
+        cascade='all, delete-orphan',
         passive_deletes=True,
     )
-    # Probably need to expose all source_dir invalid dirs here at some point
+    files: Mapped[list['DatasetFile']] = relationship(
+        'DatasetFile',
+        back_populates='dataset',
+        cascade='all, delete-orphan',
+        passive_deletes=True,
+        overlaps='file, datasets, parent, children',
+    )
+    errors: Mapped[list['DatasetError']] = relationship(
+        'DatasetError',
+        back_populates='dataset',
+        cascade='all, delete-orphan',
+        passive_deletes=True,
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ['source_dir_id', 'name_scheme_id'],
+            ['source_dirs.id', 'source_dirs.name_scheme_id'],
+            ondelete='CASCADE',
+        ),
+        ForeignKeyConstraint(
+            ['dataset_type_id', 'name_scheme_id'],
+            ['dataset_types.id', 'dataset_types.name_scheme_id'],
+            ondelete='CASCADE',
+        ),
+        # logically redundant, but needed for DatasetFile comp. ForeignKey
+        UniqueConstraint(
+            'id',
+            'source_dir_id',
+            name='uq_dataset_id_and_source_dir_id_for_dataset',
+        ),
+        # No need to re-parse a source dir with the same dataset config
+        UniqueConstraint(
+            'source_dir_id',
+            'dataset_type_id',
+            name='uq_dataset_type_and_source_dir_for_dataset',
+        ),
+        UniqueConstraint(
+            'project_id',
+            'nickname',
+            name='uq_project_id_and_nickname_for_dataset',
+        ),
+    )
 
     def __repr__(self):
-        return f'<Dataset[{self.id}] - ({self.project_id}, {self.data_type})>'
+        return f'<Dataset {self.id}: {self.nickname}>'
 
 
-class SourceDir(TableMixin, Model):
-    """An input directory of data.
+class DatasetSubset(TableMixin, Model):
+    """A subset of files from a dataset.
 
-    Each source dir can only ever be added once, but can be assigned to
-    multiple 'datasets'.
+    This is any collection of files from a dataset that should be logically
+    grouped together (updated/deleted together), typically represents a
+    subject/timepoint/session.
     """
-    __tablename__ = 'source_dirs'
+    __tablename__ = 'dataset_subsets'
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     dataset_id: Mapped[int] = mapped_column(
         Integer,
         ForeignKey('datasets.id', ondelete='CASCADE'),
-        nullable=False
+        nullable=False,
     )
-    path: Mapped[Path] = mapped_column(PathType, nullable=False)
-    name_type: Mapped[str] = mapped_column(
-        String(12),
-        ForeignKey('name_schemes.id'),
+    relative_path: Mapped[Path] = mapped_column(
+        PathType,
         nullable=False,
     )
     date_added: Mapped[datetime] = mapped_column(
@@ -90,7 +325,7 @@ class SourceDir(TableMixin, Model):
         server_default=func.now(),  # pylint: disable=not-callable
         nullable=False,
     )
-    last_update: Mapped[datetime] = mapped_column(
+    last_checked: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),  # pylint: disable=not-callable
         onupdate=func.now(),  # pylint: disable=not-callable
@@ -99,407 +334,178 @@ class SourceDir(TableMixin, Model):
 
     dataset: Mapped['Dataset'] = relationship(
         'Dataset',
-        back_populates='source_dirs',
+        back_populates='subsets',
     )
-    timepoint_dirs: Mapped[list['TimepointDir']] = relationship(
-        'TimepointDir',
+    children: Mapped[list['DatasetFile']] = relationship(
+        'DatasetFile',
         back_populates='parent',
         cascade='all, delete-orphan',
         passive_deletes=True,
+        overlaps='dataset, files',
     )
-    invalid_children: Mapped[list['InvalidData']] = relationship(
-        'InvalidData',
+    errors: Mapped[list['DatasetError']] = relationship(
+        'DatasetError',
         back_populates='parent',
         cascade='all, delete-orphan',
         passive_deletes=True,
+        overlaps='errors',
     )
 
     __table_args__ = (
-        UniqueConstraint('path', name='uq_source_dir_path'),
-    )
-
-    def __repr__(self):
-        return f'<SourceDir[{self.id}] - {self.path}>'
-
-
-class TimepointDir(TableMixin, Model):
-    """A directory containing a single timepoint from a source directory.
-    """
-    __tablename__ = 'timepoint_dirs'
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    timepoint_id: Mapped[int] = mapped_column(
-        Integer,
-        ForeignKey('timepoints.id', ondelete='CASCADE'),
-        nullable=False,
-    )
-    sourcedir_id: Mapped[int] = mapped_column(
-        Integer,
-        ForeignKey('source_dirs.id', ondelete='CASCADE'),
-        nullable=False,
-    )
-    dirname: Mapped[str] = mapped_column(PathType, nullable=False)
-    date_added: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        server_default=func.now(),  # pylint: disable=not-callable
-        nullable=False,
-    )
-    last_update: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        server_default=func.now(),  # pylint: disable=not-callable
-        onupdate=func.now(),  # pylint: disable=not-callable
-        nullable=False,
-    )
-
-    timepoint: Mapped['Timepoint'] = relationship(
-        'Timepoint',
-        back_populates='data_dirs',
-    )
-    parent: Mapped['SourceDir'] = relationship(
-        'SourceDir',
-        back_populates='timepoint_dirs',
-    )
-    children: Mapped[list['File']] = relationship(
-        'File',
-        back_populates='parent',
-        cascade='all, delete-orphan',
-        passive_deletes=True,
-    )
-
-    __table_args__ = (
+        # Logically redundant but needed for composite ForeignKey(s) on table
         UniqueConstraint(
-            'sourcedir_id',
-            'dirname',
-            name='uq_timepoint_dir_path',
+            'id',
+            'dataset_id',
+            name='uq_dataset_subset_id_and_dataset_id_for_dataset_subsets',
         ),
+        # The same subdir shouldn't be duplicated per dataset, but also
+        # can't require global uniqueness for relpath because it may be
+        # as simple as 'sub-CMHXXXX' and reused in many source dirs.
         UniqueConstraint(
-            'timepoint_id',
-            'sourcedir_id',
-            name='uq_timepoint_dir_timepoint_id_sourcedir_id',
-        ),
-    )
-
-    def __repr__(self):
-        return f'<TimepointDir[{self.id}] - {self.dirname}>'
-
-
-# This probably needs to be a table with regexes (so you can auto ingest
-#   .nii.gz, or *.pdf etc?) But maybe that's better handled in app.
-# Complicates migrations also... Maybe it should be a table.
-class FileType(str, enum.Enum):
-    NIFTI = 'nifti'
-    JSON = 'json'
-    BVEC = 'bvec'
-    BVAL = 'bval'
-    TECH_NOTES = 'tech_notes'
-
-
-# This might need to be reworked... raw niftis are special and json data
-# has to be read and stored differently also.
-class File(TableMixin, Model):
-    """An input file read from a source directory.
-    """
-    __tablename__ = 'files'
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    subdir_id: Mapped[int] = mapped_column(
-        Integer,
-        ForeignKey('timepoint_dirs.id', ondelete='CASCADE'),
-        nullable=False,
-    )
-    series_id: Mapped[int] = mapped_column(
-        Integer,
-        ForeignKey('series.id', ondelete='CASCADE'),
-        nullable=False,
-    )
-    date_added: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        server_default=func.now(),  # pylint: disable=not-callable
-        nullable=False,
-    )
-    rel_path: Mapped[str] = mapped_column(PathType, nullable=False)
-    file_type: Mapped[str] = mapped_column(
-        Enum(
-            FileType,
-            name='file_type_enum',
-            native_enum=True,
-            validate_strings=True,
-        ),
-        nullable=False
-    )
-    # Might need additional columns for file attributes (dir-, etc.)...
-    # size (bytes)?
-    # checksum?
-
-    parent: Mapped['TimepointDir'] = relationship(
-        'TimepointDir',
-        back_populates='children',
-    )
-    series: Mapped['Series'] = relationship(
-        'Series',
-        back_populates='files',
-    )
-
-    # I think I need another constraint here to avoid more than one nifti
-    # for a single series (i.e. duplicates copies...) but don't want to
-    # accidentally mess up echoes
-    __table_args__ = (
-        UniqueConstraint('subdir_id', 'rel_path', name='uq_file_path'),
-    )
-
-    def __repr__(self):
-        return (
-            f'<File[{self.id}] - (Series[{self.series_id}], '
-            f'{self.file_type})>'
-        )
-
-
-class InvalidData(TableMixin, Model):
-    """Manages all items (file/dir) found within a subject source dir.
-
-    Items are considered invalid if they don't find the expected name / org
-    scheme for the source directory.
-    """
-    __tablename__ = 'invalid_data'
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    sourcedir_id: Mapped[int] = mapped_column(
-        Integer,
-        ForeignKey('source_dirs.id', ondelete='CASCADE'),
-        nullable=False,
-    )
-    # Null if malformed dir in 'subject' level. Otherwise will
-    # always link to a session if it's a contained file that's invalid.
-    timepoint_id: Mapped[int] = mapped_column(
-        Integer,
-        ForeignKey('timepoints.id', ondelete='CASCADE'),
-        nullable=True,
-    )
-    date_added: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        server_default=func.now(),  # pylint: disable=not-callable
-        nullable=False,
-    )
-    rel_path: Mapped[str] = mapped_column(PathType, nullable=False)
-    # Might want to expand this to three states (to reflect 'unseen' state)
-    # may also want to add a field to insert a reason why ignore (with auto
-    # ignores getting a standard message)
-    ignore: Mapped[bool] = mapped_column(
-        Boolean,
-        default=False,
-        nullable=False,
-    )
-    error_msg: Mapped[str] = mapped_column(
-        String(256),
-        nullable=True,
-    )
-
-    parent: Mapped['SourceDir'] = relationship(
-        'SourceDir',
-        back_populates='invalid_children',
-    )
-    timepoint: Mapped['Timepoint'] = relationship(
-        'Timepoint',
-        back_populates='invalid_contents',
-    )
-
-    __table_args__ = (
-        UniqueConstraint(
-            'sourcedir_id', 'rel_path', name='uq_invalid_data_path',
+            'dataset_id',
+            'relative_path',
+            name='uq_dataset_id_rel_path_per_dataset_subset',
         ),
     )
 
     @property
-    def path(self):
-        """The full path to the invalid directory.
+    def full_path(self):
+        """Return the absolute path to the subdir representing the subset.
         """
-        return self.parent.path / self.rel_path
+        return self.dataset.source_dir.path / self.relative_path
 
     def __repr__(self):
-        return f'<InvalidData[{self.id}] - {self.rel_path}>'
+        return f'<DatasetSubset {self.id}: {self.relative_path}>'
 
 
-# This is a place-holder until I actually add the name-convention management
-# classes.
-class NameScheme(TableMixin, Model):
-    """Lists valid naming conventions that data collections can use.
+class DatasetFile(TableMixin, Model):
+    """Files (and their labels) belonging to a dataset.
+
+    The main role of this table is to associate a File with a Dataset, apply
+    a label that describes the role it plays in the dataset/what it is, and
+    optionally group it into sub-collections (like a subdir of subject files)
+    that can be handled or refreshed independently of the whole dataset.
     """
-    __tablename__ = 'name_schemes'
-    id: Mapped[str] = mapped_column(String(12), primary_key=True)
-    description: Mapped[str] = mapped_column(String(60))
-
-
-# Also a placeholder
-class DatasetType(TableMixin, Model):
-    """The category a dataset falls into. Changes how it's displayed, etc.
-    """
-    __tablename__ = 'dataset_types'
-    id: Mapped[str] = mapped_column(String(12), primary_key=True)
-    description: Mapped[str] = mapped_column(String(60))
-
-
-class Timepoint(TableMixin, Model):
-    """bids sess == our timepoint.
-
-    Right now this only allows one study per timepoint and doesn't validate
-    that the site code is one 'allowed' by the current study. Also doesn't
-    allow a null site (which could be problematic for some bids data.)
-    """
-    __tablename__ = 'timepoints'
+    __tablename__ = 'dataset_files'
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    project_id: Mapped[str] = mapped_column(
-        String(32),
+    dataset_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    source_dir_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    file_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    dataset_subset_id: Mapped[int] = mapped_column(Integer, nullable=True)
+    date_added: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),  # pylint: disable=not-callable
         nullable=False,
     )
-    site_id: Mapped[str] = mapped_column(
-        String(32),
-        nullable=False,
-    )
-    subject_id: Mapped[str] = mapped_column(String(32), nullable=False)
-    num: Mapped[str] = mapped_column(PaddedNumType(width=2), nullable=False)
-    is_phantom: Mapped[bool] = mapped_column(
-        Boolean, default=False, nullable=False
-    )
+    label: Mapped[str] = mapped_column(String(24), nullable=False)
 
-    project_site: Mapped['ProjectSite'] = relationship(
-        'ProjectSite',
-        back_populates='timepoints',
+    dataset: Mapped['Dataset'] = relationship(
+        'Dataset',
+        back_populates='files',
+        overlaps='file, parent, datasets, children',
     )
-    project: AssociationProxy['Project'] = association_proxy(
-        'project_site', 'project'
+    file: Mapped['File'] = relationship(
+        'File',
+        back_populates='datasets',
+        overlaps='dataset, files',
     )
-    site: AssociationProxy['Site'] = association_proxy(
-        'project_site', 'site'
-    )
-    attempts: Mapped[dict[str, 'Attempt']] = relationship(
-        'Attempt',
-        back_populates='parent',
-        collection_class=attribute_keyed_dict('num'),
-        cascade='all, delete-orphan',
-        passive_deletes=True,
-    )
-    data_dirs: Mapped[list['TimepointDir']] = relationship(
-        'TimepointDir',
-        back_populates='timepoint',
-        cascade='all, delete-orphan',
-        passive_deletes=True,
-    )
-    invalid_contents: Mapped[list['InvalidData']] = relationship(
-        'InvalidData',
-        back_populates='timepoint',
-        cascade='all, delete-orphan',
-        passive_deletes=True,
+    parent: Mapped['DatasetSubset'] = relationship(
+        'DatasetSubset',
+        back_populates='children',
+        overlaps='dataset, files',
     )
 
     __table_args__ = (
         ForeignKeyConstraint(
-            ['project_id', 'site_id'],
-            ['project_sites.project_id', 'project_sites.site_id'],
-            name='fk_timepoint_on_project_site',
+            ['dataset_id', 'source_dir_id'],
+            ['datasets.id', 'datasets.source_dir_id'],
+            ondelete='CASCADE',
+        ),
+        ForeignKeyConstraint(
+            ['file_id', 'source_dir_id'],
+            ['files.id', 'files.source_dir_id'],
+            ondelete='CASCADE',
+        ),
+        ForeignKeyConstraint(
+            ['dataset_subset_id', 'dataset_id'],
+            ['dataset_subsets.id', 'dataset_subsets.dataset_id'],
             ondelete='CASCADE',
         ),
         UniqueConstraint(
-            'subject_id',
-            'num',
-            name='uq_timepoint_subject_id_num',
+            'dataset_id',
+            'file_id',
+            name='uq_file_id_and_dataset_id_in_dataset_files',
         ),
-        UniqueConstraint(
-            'project_id',
-            'site_id',
-            'subject_id',
-            'num',
-            name='uq_timepoint_project_site_subject_num',
-        )
     )
 
     def __repr__(self):
-        if self.is_phantom:
-            return f'<Timepoint[{self.id}] - PHA - {self.subject_id}>'
-        return f'<Timepoint[{self.id}] - ({self.subject_id}, {self.num})>'
+        return f'<DatasetFile {self.id}: ({self.file_id}, {self.label})>'
 
 
-class Attempt(TableMixin, Model):
-    """Equiv to old dashboard's 'sessions' / Erin's concept of 'repeat'.
+class DatasetError(TableMixin, Model):
+    """Invalid items found in a dataset.
 
-    Renamed to avoid bids convention name collision.
+    When the configuration requires strict reporting, items not matching the
+    configuration (and not deliberately ignored) need to be reported as errors.
 
-    If the scanner stops and restarts during a timepoint, then the 'attempt'
-    increments by one.
+    When multiple datasets with 'strict' set to True reference the same
+    directory it can lead to files considered 'valid' in one to be reported as
+    'invalid' and at risk of deletion in another. This is something to fix
+    later (but not a big risk to us right now).
     """
-    __tablename__ = 'attempts'
+    __tablename__ = 'dataset_errors'
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    timepoint_id: Mapped[int] = mapped_column(
-        Integer,
-        ForeignKey('timepoints.id', ondelete='CASCADE'),
-        nullable=False,
-    )
-    num: Mapped[str] = mapped_column(PaddedNumType(width=2), nullable=False)
-    # Not readily available from sidecars
-    scan_date: Mapped[datetime] = mapped_column(
+    dataset_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    dataset_subset_id: Mapped[int] = mapped_column(Integer, nullable=True)
+    date_added: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
-        nullable=True,
-    )
-
-    parent: Mapped['Timepoint'] = relationship(
-        'Timepoint',
-        back_populates='attempts',
-    )
-    scans: Mapped[list['Series']] = relationship(
-        'Series',
-        back_populates='parent',
-        cascade='all, delete',
-        passive_deletes=True,
-        order_by='Series.num',
-    )
-
-    __table_args__ = (
-        UniqueConstraint(
-            'timepoint_id',
-            'num',
-            name='uq_attempt_timepoint_num',
-        ),
-    )
-
-    def __repr__(self):
-        return f'<Attempt[{self.id}] - {self.num}>'
-
-
-class Series(TableMixin, Model):
-    """Equiv to old dashboard's 'scan'. Renamed for clarity.
-    """
-    __tablename__ = 'series'
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    attempt_id: Mapped[int] = mapped_column(
-        Integer,
-        ForeignKey('attempts.id', ondelete='CASCADE'),
+        server_default=func.now(),  # pylint: disable=not-callable
         nullable=False,
     )
-    num: Mapped[int] = mapped_column(
-        PaddedNumType(width=2), nullable=False
+    relative_path: Mapped[Path] = mapped_column(PathType, nullable=False)
+    error_message: Mapped[str] = mapped_column(String(256), nullable=False)
+    ignored: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        nullable=False
     )
-    description: Mapped[int] = mapped_column(String(64), nullable=False)
 
-    parent: Mapped['Attempt'] = relationship(
-        'Attempt',
-        back_populates='scans',
+    dataset: Mapped['Dataset'] = relationship(
+        'Dataset',
+        back_populates='errors',
+        overlaps='errors',
     )
-    files: Mapped[list['File']] = relationship(
-        'File',
-        back_populates='series',
-        cascade='all, delete-orphan',
-        passive_deletes=True,
+    parent: Mapped['DatasetSubset'] = relationship(
+        'DatasetSubset',
+        back_populates='errors',
+        overlaps='dataset, errors',
     )
 
     __table_args__ = (
+        ForeignKeyConstraint(
+            ['dataset_id'],
+            ['datasets.id'],
+            ondelete='CASCADE',
+        ),
+        ForeignKeyConstraint(
+            ['dataset_subset_id', 'dataset_id'],
+            ['dataset_subsets.id', 'dataset_subsets.dataset_id'],
+            ondelete='CASCADE',
+        ),
         UniqueConstraint(
-            'attempt_id',
-            'num',
-            name='uq_attempt_series_num',
+            'dataset_id',
+            'relative_path',
+            name='uq_dataset_id_and_rel_path_in_dataset_errors',
         ),
     )
 
+    @property
+    def full_path(self):
+        """Return the absolute path to the subdir of the error.
+        """
+        return self.dataset.source_dir.path / self.relative_path
+
     def __repr__(self):
-        return f'<Series[{self.id}] - {self.num}: {self.description}>'
+        return f'<DatasetError {self.id}: {self.relative_path}>'
