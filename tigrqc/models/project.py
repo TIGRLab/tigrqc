@@ -16,7 +16,8 @@ from tigrqc.models.types import PathType
 if TYPE_CHECKING:
     from flask_sqlalchemy.model import Model
 
-    from tigrqc.models.dataset import Dataset, Timepoint
+    from tigrqc.models.dataset import Dataset
+    from tigrqc.models.participants import Timepoint
 else:
     Model = db.Model
 

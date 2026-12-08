@@ -4,7 +4,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import (JSON, Boolean, DateTime, ForeignKey,
+from sqlalchemy import (JSON, Boolean, CheckConstraint, DateTime, ForeignKey,
                         ForeignKeyConstraint, Integer, String,
                         UniqueConstraint, func)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -306,7 +306,7 @@ class DatasetSubset(TableMixin, Model):
 
     This is any collection of files from a dataset that should be logically
     grouped together (updated/deleted together), typically represents a
-    subject/timepoint/session.
+    timepoint.
     """
     __tablename__ = 'dataset_subsets'
 
@@ -316,6 +316,15 @@ class DatasetSubset(TableMixin, Model):
         ForeignKey('datasets.id', ondelete='CASCADE'),
         nullable=False,
     )
+    # These f. keys indicate what 'owns' this subset of files. By default
+    # a timepoint will, but an attempt or series may.
+    timepoint_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey('timepoints.id', ondelete='CASCADE'),
+        nullable=False,
+    )
+    attempt_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    series_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     relative_path: Mapped[Path] = mapped_column(
         PathType,
         nullable=False,
@@ -339,9 +348,10 @@ class DatasetSubset(TableMixin, Model):
     children: Mapped[list['DatasetFile']] = relationship(
         'DatasetFile',
         back_populates='parent',
+        foreign_keys='[DatasetFile.dataset_subset_id, DatasetFile.dataset_id]',
         cascade='all, delete-orphan',
         passive_deletes=True,
-        overlaps='dataset, files',
+        overlaps='dataset, files, timepoint',
     )
     errors: Mapped[list['DatasetError']] = relationship(
         'DatasetError',
@@ -349,6 +359,20 @@ class DatasetSubset(TableMixin, Model):
         cascade='all, delete-orphan',
         passive_deletes=True,
         overlaps='errors',
+    )
+    timepoint: Mapped['Timepoint'] = relationship(
+        'Timepoint',
+        back_populates='dataset_dirs',
+    )
+    attempt: Mapped['Attempt'] = relationship(
+        'Attempt',
+        back_populates='dataset_dirs',
+        overlaps='timepoint',
+    )
+    series: Mapped['Series'] = relationship(
+        'Series',
+        back_populates='dataset_dirs',
+        overlaps='timepoint, attempt',
     )
 
     __table_args__ = (
@@ -358,6 +382,11 @@ class DatasetSubset(TableMixin, Model):
             'dataset_id',
             name='uq_dataset_subset_id_and_dataset_id_for_dataset_subsets',
         ),
+        UniqueConstraint(
+            'id',
+            'timepoint_id',
+            name='uq_dataset_subset_id_and_timepoint_id_for_dataset_subsets',
+        ),
         # The same subdir shouldn't be duplicated per dataset, but also
         # can't require global uniqueness for relpath because it may be
         # as simple as 'sub-CMHXXXX' and reused in many source dirs.
@@ -365,6 +394,21 @@ class DatasetSubset(TableMixin, Model):
             'dataset_id',
             'relative_path',
             name='uq_dataset_id_rel_path_per_dataset_subset',
+        ),
+        ForeignKeyConstraint(
+            ['attempt_id', 'timepoint_id'],
+            ['attempts.id', 'attempts.timepoint_id'],
+            ondelete='CASCADE',
+        ),
+        ForeignKeyConstraint(
+            ['series_id', 'attempt_id'],
+            ['series.id', 'series.attempt_id'],
+            ondelete='CASCADE',
+        ),
+        # Ensure attempt foreign key is set if series is
+        CheckConstraint(
+            'series_id IS NULL OR attempt_id IS NOT NULL',
+            name='ch_dataset_subset_requires_attempt_if_owned_by_series',
         ),
     )
 
@@ -385,6 +429,10 @@ class DatasetFile(TableMixin, Model):
     a label that describes the role it plays in the dataset/what it is, and
     optionally group it into sub-collections (like a subdir of subject files)
     that can be handled or refreshed independently of the whole dataset.
+
+    It also indicates 'ownership' of a file. A file may 'belong' to an entire
+    project, a timepoint, an attempt, or a series. If not linked to a specific
+    item in a project, then the file is assumed to belong to the project.
     """
     __tablename__ = 'dataset_files'
 
@@ -393,6 +441,15 @@ class DatasetFile(TableMixin, Model):
     source_dir_id: Mapped[int] = mapped_column(Integer, nullable=False)
     file_id: Mapped[int] = mapped_column(Integer, nullable=False)
     dataset_subset_id: Mapped[int] = mapped_column(Integer, nullable=True)
+    # These foreign keys indicate ownership. If none are set the file is
+    # 'owned' globally by the project.
+    timepoint_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey('timepoints.id', ondelete='CASCADE'),
+        nullable=True,
+    )
+    attempt_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    series_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     date_added: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),  # pylint: disable=not-callable
@@ -413,10 +470,30 @@ class DatasetFile(TableMixin, Model):
     parent: Mapped['DatasetSubset'] = relationship(
         'DatasetSubset',
         back_populates='children',
-        overlaps='dataset, files',
+        foreign_keys=[dataset_subset_id, dataset_id],
+        overlaps='dataset, files, timepoint',
+    )
+    timepoint: Mapped['Timepoint'] = relationship(
+        'Timepoint',
+        back_populates='dataset_files',
+    )
+    attempt: Mapped['Attempt'] = relationship(
+        'Attempt',
+        back_populates='dataset_files',
+        overlaps='timepoint',
+    )
+    series: Mapped['Series'] = relationship(
+        'Series',
+        back_populates='dataset_files',
+        overlaps='timepoint, attempt',
     )
 
     __table_args__ = (
+        UniqueConstraint(
+            'dataset_id',
+            'file_id',
+            name='uq_file_id_and_dataset_id_in_dataset_files',
+        ),
         ForeignKeyConstraint(
             ['dataset_id', 'source_dir_id'],
             ['datasets.id', 'datasets.source_dir_id'],
@@ -432,10 +509,33 @@ class DatasetFile(TableMixin, Model):
             ['dataset_subsets.id', 'dataset_subsets.dataset_id'],
             ondelete='CASCADE',
         ),
-        UniqueConstraint(
-            'dataset_id',
-            'file_id',
-            name='uq_file_id_and_dataset_id_in_dataset_files',
+        ForeignKeyConstraint(
+            ['dataset_subset_id', 'timepoint_id'],
+            ['dataset_subsets.id', 'dataset_subsets.timepoint_id'],
+            ondelete='CASCADE',
+        ),
+        ForeignKeyConstraint(
+            ['attempt_id', 'timepoint_id'],
+            ['attempts.id', 'attempts.timepoint_id'],
+            ondelete='CASCADE',
+        ),
+        ForeignKeyConstraint(
+            ['series_id', 'attempt_id'],
+            ['series.id', 'series.attempt_id'],
+            ondelete='CASCADE',
+        ),
+        # Ensure no 'levels' are skipped when ownership is set
+        CheckConstraint(
+            'dataset_subset_id IS NULL OR timepoint_id IS NOT NULL',
+            name='ch_dataset_files_requires_timepoint_if_parent_subset_exists',
+        ),
+        CheckConstraint(
+            'attempt_id IS NULL OR timepoint_id IS NOT NULL',
+            name='ch_dataset_files_requires_timepoint_if_owned_by_attempt',
+        ),
+        CheckConstraint(
+            'series_id IS NULL OR attempt_id IS NOT NULL',
+            name='ch_dataset_files_requires_attempt_if_owned_by_series',
         ),
     )
 
