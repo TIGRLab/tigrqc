@@ -12,6 +12,7 @@ from pydantic_core import InitErrorDetails, PydanticCustomError
 
 from .parsers import FILE_READERS
 from .post_processors import POST_PROCESSORS
+from tigrqc.exceptions import FileReadException
 
 FileTypes = Literal[tuple(FILE_READERS.keys())]  # type: ignore[valid-type]
 ScopeTypes = Literal['dataset', 'timepoint', 'attempt', 'series']
@@ -479,6 +480,8 @@ class FileValue(StrictBaseModel):
     """
     keys: list[str] = Field(min_length=1)
     store: str
+    required: bool = True
+    default: str = None
 
     @model_validator(mode='before')
     @classmethod
@@ -705,8 +708,8 @@ def check_references(template: str, name_scheme: dict[str, str]) -> list[str]:
 class DatasetConfig(NameSchemeDependent):
     """Configuration for ingesting a dataset.
     """
-    id: str
-    description: str
+    # id: str
+    # description: str
     timepoint_dir: TimepointDir | None = None
     append_path: list[list[TemplatedRegex]] = Field(default_factory=list)
     find: list[FileSystemItem] = Field(min_length=1)
@@ -1336,8 +1339,22 @@ def scan_data_dir(data_dir, conf_tree, collected=None, strict=True):
         if item.is_file():
             found = find_match(item, conf_tree.files, collected)
             if found:
-                if found.conf.label != 'ignore':
-                    matches.append(found)
+                if found.conf.label == 'ignore':
+                    continue
+
+                if found.conf.load_vals:
+                    try:
+                        loaded_vals = load_file_vals(
+                            found.path, found.conf.load_vals
+                        )
+                    except FileReadException as e:
+                        fails.append(
+                            InvalidItem(item, str(e))
+                        )
+                        continue
+                    found.fields = found.fields | loaded_vals
+
+                matches.append(found)
             elif strict:
                 fails.append(
                     InvalidItem(item, 'File does not match configuration')
@@ -1386,3 +1403,47 @@ def scan_data_dir(data_dir, conf_tree, collected=None, strict=True):
 
     return matches, fails
 
+
+def load_file_vals(file_path: Path, conf: LoadedValues) -> dict[Any, Any]:
+    """Read in file values and add them to the parsed file objects.
+    """
+    try:
+        file_reader = FILE_READERS[conf.format]
+    except KeyError:
+        raise FileReadException(
+            f'Unrecognized declared file type "{conf.format}" for '
+            f'file "{file_path}"'
+        )
+
+    try:
+        contents = file_reader(file_path)
+    except Exception as e:
+        raise FileReadException(
+            f'Failed to read contents of file "{file_path}"'
+        ) from e
+
+    loaded_values = {}
+    for entry in conf.values:
+        value = read_value(contents, entry.keys)
+        if value is None and entry.required:
+            if not entry.default:
+                raise FileReadException(
+                    f'Required key(s) "{entry.keys}" not found in file '
+                    f'"{file_path}"'
+                )
+            value = entry.default
+        loaded_values[entry.store] = value
+
+    return loaded_values
+
+
+def read_value(contents: dict, keys: list[str]) -> str | None:
+    """Recursively retrieve values using a list of keys.
+    """
+    result = contents
+    for key in keys:
+        try:
+            result = result[key]
+        except (KeyError, TypeError):
+            return None
+    return str(result)
