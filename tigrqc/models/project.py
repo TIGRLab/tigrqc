@@ -173,6 +173,11 @@ class ProjectSite(TableMixin, Model):
         ForeignKey('sites.id', ondelete='CASCADE'),
         primary_key=True,
     )
+    tag: Mapped[str] = mapped_column(
+        'tag',
+        String(24),
+        nullable=True,
+    )
 
     project: Mapped['Project'] = relationship(
         'Project',
