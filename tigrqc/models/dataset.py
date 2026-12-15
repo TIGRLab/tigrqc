@@ -418,6 +418,13 @@ class DatasetSubset(TableMixin, Model):
         """
         return self.dataset.source_dir.path / self.relative_path
 
+    def clear_old_errors(self):
+        """Remove error messages for files that no longer exist.
+        """
+        for error in self.errors:
+            if not error.full_path.exists():
+                error.delete()
+
     def __repr__(self):
         return f'<DatasetSubset {self.id}: {self.relative_path}>'
 
