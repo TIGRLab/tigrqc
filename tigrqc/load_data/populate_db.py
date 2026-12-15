@@ -302,12 +302,12 @@ def add_timepoint_scope_item(
     for child in item.children:
         try:
             if child.conf.scope == 'timepoint':
-                add_timepoint_scope_item(item, dataset, parent_dir=subset)
+                add_timepoint_scope_item(child, dataset, parent_dir=subset)
             # elif child.conf.scope == 'attempt':
-            #     add_attempt_scope_item(item, dataset, parent_dir=subset)
+            #     add_attempt_scope_item(child, dataset, parent_dir=subset)
             elif child.conf.scope == 'series':
                 add_series_scope_item(
-                    item, dataset, parent=timepoint, parent_dir=subset
+                    child, dataset, parent=timepoint, parent_dir=subset
                 )
         except Exception as e:
             get_or_create(
@@ -392,7 +392,7 @@ def add_series_scope_item(
             continue
         try:
             add_series_scope_item(
-                item, dataset, parent=attempt, parent_dir=dataset_subset
+                child, dataset, parent=attempt, parent_dir=dataset_subset
             )
         except Exception as e:
             get_or_create(
