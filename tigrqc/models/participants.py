@@ -160,7 +160,7 @@ class Attempt(TableMixin, Model):
     )
 
     def __repr__(self):
-        return f'<Attempt[{self.id}] - ({self.timepoint_id}, {self.num}>)'
+        return f'<Attempt[{self.id}] - ({self.timepoint_id}, {self.num})>'
 
 
 class Series(TableMixin, Model):
