@@ -8,12 +8,13 @@ from tigrqc.models import (db, get_or_create, Timepoint, Attempt, Series,
                            Dataset, DatasetError, File, DatasetFile,
                            DatasetSubset, func, Project)
 from .config_validators import (MatchedItem, test_build_nodes, test_sort_nodes,
-                                scan_data_dir, InvalidItem)
-# from .config_validators import (NameScheme, DatasetConfig, test_sort_nodes,
-#                                 test_build_nodes, scan_data_dir, MatchedItem,
-#                                 InvalidItem)
+                                read_source_dir, InvalidItem)
 from .parsers import read_yaml
 from tigrqc.exceptions import InvalidDataException
+
+# Using ScopeTypes doesn't work. Literal doesn't work that way. Gotta clean
+# that redundancy up.
+SCOPES = ['dataset', 'timepoint', 'attempt', 'series']
 
 
 def bids_test(dir_path: Path, strict=True):
@@ -37,11 +38,27 @@ def bids_test(dir_path: Path, strict=True):
     tree_conf = test_build_nodes(top_level, children=nested)
 
     # matches, fails = scan_data_dir(dir_path, tree_conf, strict=strict)
-    matches, fails = scan_data_dir(
+    matches, fails = read_source_dir(
         dataset.source_dir.path,
         tree_conf,
         strict=strict
     )
+
+    # Run post processors
+    by_scope = sort_by_scope(matches)
+    post_procs = dataset.dataset_type.get_config().post_processors
+
+    for processor in post_procs:
+        # Filter out invalid items each time
+        items = [
+            item for item in by_scope[processor.scope]
+            if item.state != 'invalid'
+        ]
+        # Modifies them in place. As long as .invalidate is called
+        # errors will not be processed again. If error doesn't matter to
+        # end user their post processor can just discard it.
+        new_errors = processor.run(items)
+        fails.extend(new_errors)
 
     # Clear errors that no longer exist on the filesystem
     for item in dataset.errors:
@@ -62,13 +79,16 @@ def bids_test(dir_path: Path, strict=True):
         )
 
     for item in matches:
-        if item.conf.scope == 'dataset':
+        if item.state == 'invalid':
+            continue
+
+        if item.scope == 'dataset':
             add_dataset_scope_item(item, dataset)
-        elif item.conf.scope == 'timepoint':
+        elif item.scope == 'timepoint':
             add_timepoint_scope_item(item, dataset)
         # elif item.conf.scope == 'attempt'
         #     add_attempt_scope_item
-        elif item.conf.scope == 'series':
+        elif item.scope == 'series':
             add_series_scope_item(item, dataset)
 
 
@@ -238,19 +258,29 @@ def fix_project_fields(item: MatchedItem, project: Project) -> None:
     return
 
 
-def sort_by_scope(found_items: list[MatchedItem]) -> dict[str, list[MatchedItem]]:
-    """Take a list of MatchedItems and sort them by scope.
+def sort_by_scope(
+        found_items: list[MatchedItem]
+) -> dict[str, list[MatchedItem]]:
+    """Sort all MatchedItems in the file tree by scope.
     """
-    by_scope = {
-        'dataset': [],
-        'timepoint': [],
-        'attempt': [],
-        'series': [],
-    }
+    result = {scope: [] for scope in SCOPES}
+
+    def recurse(item: MatchedItem):
+        """Recursively add children by their scope.
+        """
+        if item.state == 'invalid':
+            # Just in case an invalidated item slipped through.
+            return
+
+        result[item.scope].append(item)
+
+        for child in item.children:
+            recurse(child)
+
     for item in found_items:
-        # Scope will have already been validated to be in the above set of keys
-        by_scope[item.conf.scope].append(item)
-    return by_scope
+        recurse(item)
+
+    return result
 
 
 def add_dataset_scope_item(item: MatchedItem, dataset: Dataset) -> None:
