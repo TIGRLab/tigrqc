@@ -668,6 +668,7 @@ class FileSystemItem(NameSchemeDependent):
     append_path: list[list[TemplatedRegex]] = Field(default_factory=list)
     patterns: list[TemplatedRegex] = Field(min_length=1)
     load_vals: LoadedValues | None = None
+    any_depth: bool = False
 
     @model_validator(mode='before')
     @classmethod
@@ -759,6 +760,7 @@ class Subset(FileSystemItem):
     # Holds items expected to be nested within this directory. Should be
     # empty until populated during run time.
     children: list = Field(default_factory=list)
+    any_depth: bool = False
 
     @model_validator(mode='before')
     @classmethod
@@ -802,6 +804,11 @@ class Subset(FileSystemItem):
 
             try:
                 del data['label']
+            except KeyError:
+                pass
+
+            try:
+                del data['any_depth']
             except KeyError:
                 pass
 
@@ -861,8 +868,9 @@ class DatasetConfig(NameSchemeDependent):
     find: list[FileSystemItem] = Field(min_length=1)
     ignore: list[IgnoreFileSystemItem] = Field(default_factory=list)
     post_processors: list[PostProcessorConfig] = Field(default_factory=list)
+    strict: bool = True
     # Sorted post_processors by scope, for convenience sake
-    _keyed_processors: dict[str, list[PostProcessorConfig]] = PrivateAttr()
+    # _keyed_processors: dict[str, list[PostProcessorConfig]] = PrivateAttr()
 
     @model_validator(mode='before')
     @classmethod
@@ -891,19 +899,36 @@ class DatasetConfig(NameSchemeDependent):
         return self
 
     @model_validator(mode='after')
-    def sort_processors_by_scope(self) -> Self:
-        """Organize the defined post processors by their scope.
+    def check_strict_not_undermined(self) -> Self:
+        """Ensure entries don't undermine strict error reporting if its set.
         """
-        processors = {}
-        for item in self.post_processors:
-            processors.setdefault(item.scope, []).append(item)
-        self._keyed_processors = processors
+        if not self.strict:
+            return self
+
+        if any(item for item in self.find if item.any_depth == True):
+            raise ValueError(
+                'Cannot use option "any_depth" when strict reporting of '
+                'unmatched files/dirs is turned on. Either turn "strict" mode '
+                'off or disable "any_depth" and specify the full expected '
+                'path prefix for all items.'
+            )
+
         return self
 
-    def get_processors(self, scope: str) -> list[PostProcessorConfig]:
-        """Get a list of all processors that apply to a specific scope.
-        """
-        return self._keyed_processors.get(scope, [])
+    # @model_validator(mode='after')
+    # def sort_processors_by_scope(self) -> Self:
+    #     """Organize the defined post processors by their scope.
+    #     """
+    #     processors = {}
+    #     for item in self.post_processors:
+    #         processors.setdefault(item.scope, []).append(item)
+    #     self._keyed_processors = processors
+    #     return self
+
+    # def get_processors(self, scope: str) -> list[PostProcessorConfig]:
+    #     """Get a list of all processors that apply to a specific scope.
+    #     """
+    #     return self._keyed_processors.get(scope, [])
 
 
 ##########################################################################
@@ -1041,74 +1066,74 @@ def make_inter_form(ds_conf: DatasetConfig) -> list[InterForm]:
 #     return TreeNode(files=files, subdirs=final_dirs)
 
 
-def read_source_dir(source_path, conf_tree, collected=None, strict=True):
-    """Parse a source directory using the tree form of the user configuration.
+# def read_source_dir(source_path, conf_tree, collected=None, strict=True):
+#     """Parse a source directory using the tree form of the user configuration.
 
-    Strict controls whether to report unmatched items as errors. If it's used,
-    reporting may be turned off for select items by explicitly adding an
-    'ignore' item for them in the dataset configuration.
-    """
-    collected = collected or {}
-    found = {
-        'tp_dirs': [],
-        'files': [],
-    }
-    # This isn't collected if strict=False
-    fails = []
+#     Strict controls whether to report unmatched items as errors. If it's used,
+#     reporting may be turned off for select items by explicitly adding an
+#     'ignore' item for them in the dataset configuration.
+#     """
+#     collected = collected or {}
+#     found = {
+#         'tp_dirs': [],
+#         'files': [],
+#     }
+#     # This isn't collected if strict=False
+#     fails = []
 
-    for item in source_path.iterdir():
-        entry = None
-        for regex in conf_tree.files:
-            match = regex.match(item.name)
-            if match:
-                entry = match.groupdict()
-                entry['path'] = item
-                entry['conf'] = conf_tree.files[regex]
-                if entry['conf'].entry.load_vals:
-                    # Needs implementation still
-                    load_metadata(entry)
+#     for item in source_path.iterdir():
+#         entry = None
+#         for regex in conf_tree.files:
+#             match = regex.match(item.name)
+#             if match:
+#                 entry = match.groupdict()
+#                 entry['path'] = item
+#                 entry['conf'] = conf_tree.files[regex]
+#                 if entry['conf'].entry.load_vals:
+#                     # Needs implementation still
+#                     load_metadata(entry)
 
-        if entry:
-            all_vals = {**collected, **entry}
-            # Found a match to a terminal item.
-            if entry['conf'].entry.scope == 'ignore':
-                # Deliberately ignore, so pass
-                continue
-            elif entry['conf'].is_tp_dir:
-                found['tp_dirs'].append(all_vals)
-            else:
-                found['files'].append(all_vals)
-            continue
+#         if entry:
+#             all_vals = {**collected, **entry}
+#             # Found a match to a terminal item.
+#             if entry['conf'].entry.scope == 'ignore':
+#                 # Deliberately ignore, so pass
+#                 continue
+#             elif entry['conf'].is_tp_dir:
+#                 found['tp_dirs'].append(all_vals)
+#             else:
+#                 found['files'].append(all_vals)
+#             continue
 
-        # No terminal item matched. If the item is not a dir, this an error.
-        if not item.is_dir():
-            if strict:
-                fails.append(f'Unknown file found - {item}')
-            continue
+#         # No terminal item matched. If the item is not a dir, this an error.
+#         if not item.is_dir():
+#             if strict:
+#                 fails.append(f'Unknown file found - {item}')
+#             continue
 
-        match = None
-        for dir_regex in conf_tree.subdirs:
-            m = dir_regex.match(item.name)
-            if m:
-                match = m
-                entry = {**collected, **match.groupdict()}
-                conf = conf_tree.subdirs[dir_regex]
-                break
+#         match = None
+#         for dir_regex in conf_tree.subdirs:
+#             m = dir_regex.match(item.name)
+#             if m:
+#                 match = m
+#                 entry = {**collected, **match.groupdict()}
+#                 conf = conf_tree.subdirs[dir_regex]
+#                 break
 
-        if not match:
-            if strict:
-                fails.append(f'Unknown directory found - {item}')
-            continue
+#         if not match:
+#             if strict:
+#                 fails.append(f'Unknown directory found - {item}')
+#             continue
 
-        # Collect files recursively from this directory
-        subdir_results, subdir_fails = read_source_dir(
-            item, conf_tree, entry
-        )
-        found['tp_dirs'].extend(subdir_results['tp_dirs'])
-        found['files'].extend(subdir_results['files'])
-        fails.extend(subdir_fails)
+#         # Collect files recursively from this directory
+#         subdir_results, subdir_fails = read_source_dir(
+#             item, conf_tree, entry
+#         )
+#         found['tp_dirs'].extend(subdir_results['tp_dirs'])
+#         found['files'].extend(subdir_results['files'])
+#         fails.extend(subdir_fails)
 
-    return found, fails
+#     return found, fails
 
 
 def pydantic_load(ds_conf):
@@ -1392,6 +1417,7 @@ class DirNode:
     subset: Subset | None = None
     files: dict[re.Pattern, FileSystemItem] = field(default_factory=dict)
     dirs: dict[re.Pattern, 'DirNode'] = field(default_factory=dict)
+    skip_dirs: bool = False
 
 
 def test_build_nodes(items, children=None):
@@ -1402,6 +1428,7 @@ def test_build_nodes(items, children=None):
     files = {}
     dirs = {}
     final_dirs = {}
+    pass_unmatched_dirs = False
 
     for entry in items:
         if entry.append_path == []:
@@ -1412,6 +1439,12 @@ def test_build_nodes(items, children=None):
                 for alt_pattern in entry.patterns:
                     final_dirs[alt_pattern] = subdir
             else:
+                if entry.any_depth:
+                    # If a directory is found at this level and doesn't
+                    # match a regex its contents can still match this
+                    # entry so pass it.
+                    pass_unmatched_dirs = True
+
                 for regex in entry.patterns:
                     files[regex] = entry
             continue
@@ -1429,7 +1462,7 @@ def test_build_nodes(items, children=None):
         subdir = test_build_nodes(entries, children=children)
         final_dirs[pattern] = subdir
 
-    return DirNode(files=files, dirs=final_dirs)
+    return DirNode(files=files, dirs=final_dirs, skip_dirs=pass_unmatched_dirs)
 
 from pathlib import Path
 
@@ -1705,7 +1738,7 @@ def read_source_dir(
             matches.append(found)
             continue
 
-        # Handle a matched directory. Accumulate 'fields' and find children.
+        # Handle a directory. Accumulate 'fields' and find children.
         matched = None
         for regex in config.dirs:
             matched = regex.match(item.name)
@@ -1713,6 +1746,19 @@ def read_source_dir(
                 break
 
         if not matched:
+            if config.skip_dirs:
+                # Files that accept any depth / don't care about path
+                # may be nested inside so recurse.
+                sub_matches, sub_errors = read_source_dir(
+                    item,
+                    config,
+                    collected_fields=collected_fields,
+                    parent=parent,
+                    strict=strict,
+                )
+                matches.extend(sub_matches)
+                errors.extend(sub_errors)
+
             if strict:
                 errors.append(
                     InvalidItem(path=item, msg='Directory not recognized.')
