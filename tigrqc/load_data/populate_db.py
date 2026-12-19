@@ -41,7 +41,7 @@ def bids_test(dir_path: Path, strict=True):
     matches, fails = read_source_dir(
         dataset.source_dir.path,
         tree_conf,
-        strict=strict
+        strict=dataset.dataset_type.get_config().strict
     )
 
     # Run post processors
@@ -68,28 +68,10 @@ def bids_test(dir_path: Path, strict=True):
     # Report unrecognized top level files/dirs. List will be empty if
     # strict=False
     for item in fails:
-        error, _ = get_or_create(
-            db.session,
-            DatasetError,
-            dataset_id=dataset.id,
-            relative_path=item.path.relative_to(dataset.source_dir.path),
-            other_fields={
-                'error_message': item.msg,
-            },
-        )
+        get_or_add_error(item.path, item.msg, dataset)
 
     for item in matches:
-        if item.state == 'invalid':
-            continue
-
-        if item.scope == 'dataset':
-            add_dataset_scope_item(item, dataset)
-        elif item.scope == 'timepoint':
-            add_timepoint_scope_item(item, dataset)
-        # elif item.conf.scope == 'attempt'
-        #     add_attempt_scope_item
-        elif item.scope == 'series':
-            add_series_scope_item(item, dataset)
+        add_discovered_item(item, dataset)
 
 
 # def add_filesystem_item(
@@ -283,11 +265,10 @@ def sort_by_scope(
     return result
 
 
-def add_dataset_scope_item(item: MatchedItem, dataset: Dataset) -> None:
+def add_dataset_scope_item(
+        item: MatchedItem, dataset: Dataset, **kwargs
+) -> None:
     """Add a discovered item with scope == 'dataset' to the database.
-
-    Note that if the item has children they must each be added to the database
-    individually!
     """
     if not item.path.is_file():
         raise InvalidDataException(
@@ -302,6 +283,7 @@ def add_timepoint_scope_item(
         item: MatchedItem,
         dataset: Dataset,
         parent_dir: DatasetSubset | None = None,
+        **kwargs,
 ) -> None:
     """Add a discovered item with scope 'timepoint' to the database.
     """
@@ -318,38 +300,56 @@ def add_timepoint_scope_item(
         subset.clear_old_errors()
 
     for error in item.errors:
-        get_or_create(
-            db.session,
-            DatasetError,
-            dataset_id=dataset.id,
-            relative_path=error.path.relative_to(dataset.source_dir.path),
-            other_fields={
-                'dataset_subset_id': subset.id,
-                'error_message': error.msg,
-            }
-        )
+        get_or_add_error(error.path, error.msg, dataset, subset=subset)
 
     for child in item.children:
-        try:
-            if child.conf.scope == 'timepoint':
-                add_timepoint_scope_item(child, dataset, parent_dir=subset)
-            # elif child.conf.scope == 'attempt':
-            #     add_attempt_scope_item(child, dataset, parent_dir=subset)
-            elif child.conf.scope == 'series':
-                add_series_scope_item(
-                    child, dataset, parent=timepoint, parent_dir=subset
-                )
-        except Exception as e:
-            get_or_create(
-                db.session,
-                DatasetError,
-                dataset_id=dataset.id,
-                relative_path=child.path.relative_to(dataset.source_dir.path),
-                other_fields={
-                    'dataset_subset_id': subset.id,
-                    'error_message': str(e),
-                }
-            )
+        add_discovered_item(
+            child,
+            dataset,
+            parent=timepoint,
+            parent_dir=subset,
+            limit_scope=['timepoint', 'attempt', 'series'],
+        )
+
+
+def add_attempt_scope_item(
+        item: MatchedItem,
+        dataset: Dataset,
+        parent: Timepoint | None = None,
+        parent_dir: DatasetSubset | None = None,
+) -> None:
+    """Add a discovered item with scope 'attempt' to the database.
+    """
+    if parent:
+        timepoint = parent
+    else:
+        timepoint, _ = get_or_add_timepoint(item, dataset)
+
+    attempt, _ = get_or_add_attempt(item, timepoint)
+
+    if item.path.is_file():
+        add_file(item, dataset, owner=attempt, parent_dir=parent_dir)
+        return
+
+    if parent_dir:
+        # This is a directory and it was given a directory... we don't support
+        # nesting like this, so ignore this and use its parent
+        dataset_subset = parent_dir
+    else:
+        dataset_subset = get_or_add_subset(item, dataset, owner=attempt)
+        dataset_subset.clear_old_errors()
+
+    for error in item.errors:
+        get_or_add_error(error.path, error.msg, dataset, subset=dataset_subset)
+
+    for child in item.children:
+        add_discovered_item(
+            child,
+            dataset,
+            parent=attempt,
+            parent_dir=dataset_subset,
+            limit_scope=['attempt', 'series']
+        )
 
 
 def add_series_scope_item(
@@ -371,8 +371,6 @@ def add_series_scope_item(
         attempt, _ = get_or_add_attempt(item, timepoint)
 
     try:
-        # Split series mutated series nums need to have been handled
-        # well before this point...
         series = item.fields['series']
         description = item.fields['description']
     except KeyError:
@@ -401,40 +399,20 @@ def add_series_scope_item(
         # ignore the directory and just attach children to current parent.
         dataset_subset = parent_dir
     else:
-        dataset_subset = get_or_add_subset(item, dataset, series)
+        dataset_subset = get_or_add_subset(item, dataset, owner=series)
         dataset_subset.clear_old_errors()
 
     for error in item.errors:
-        get_or_create(
-            db.session,
-            DatasetError,
-            dataset_id=dataset.id,
-            relative_path=error.path.relative_to(dataset.source_dir.path),
-            other_fields={
-                'dataset_subset_id': dataset.id,
-                'error_message': error.msg,
-            }
-        )
+        get_or_add_error(error.path, error.msg, dataset, subset=dataset_subset)
 
     for child in item.children:
-        if child.conf.scope != 'series':
-            # Other scopes nested within a series not supported
-            continue
-        try:
-            add_series_scope_item(
-                child, dataset, parent=attempt, parent_dir=dataset_subset
-            )
-        except Exception as e:
-            get_or_create(
-                db.session,
-                DatasetError,
-                dataset_id=dataset.id,
-                relative_path=child.path.relative_to(dataset.source_dir.path),
-                other_fields={
-                    'dataset_subset_id': subset.id,
-                    'error_message': str(e),
-                }
-            )
+        add_discovered_item(
+            child,
+            dataset,
+            parent=attempt,
+            parent_dir=dataset_subset,
+            limit_scope=['series']
+        )
 
 
 def add_file(
@@ -595,6 +573,33 @@ def get_or_add_attempt(
     )
 
 
+def get_or_add_error(
+    path: Path,
+    msg: str,
+    dataset: Dataset,
+    subset: DatasetSubset | None = None,
+) -> tuple[DatasetError, bool]:
+    """Get or add an error to a dataset.
+    """
+    other_fields = {
+        'error_message': msg
+    }
+
+    if subset:
+        other_fields['dataset_subset_id'] = subset.id
+
+    error, created = get_or_create(
+        db.session,
+        DatasetError,
+        dataset_id=dataset.id,
+        relative_path=path.relative_to(dataset.source_dir.path),
+        other_fields=other_fields,
+    )
+
+    return error, created
+
+
+## Do I even need this function / is it appropriate?
 def update_errors(
     errors: list[InvalidItem],
     dataset: Dataset,
@@ -620,3 +625,38 @@ def update_errors(
             relative_path=error.path.relative_to(dataset.source_dir.path),
             other_fields=other_fields,
         )
+
+
+def add_discovered_item(
+        item: MatchedItem,
+        dataset: Dataset,
+        parent: Timepoint | Attempt | Series | None = None,
+        parent_dir: DatasetSubset | None = None,
+        limit_scope: list[str] | None = None,
+) -> None:
+    """Add a found item to the database.
+    """
+    if item.state == 'invalid':
+        # No work. Must have slipped through somehow.
+        return
+
+    if limit_scope and item.scope not in limit_scope:
+        message = 'Invalid scope found when attempting to add item to dataset.'
+        get_or_add_error(item.path, message, dataset)
+        return
+
+    try:
+        HANDLERS[item.scope](
+            item, dataset, parent=parent, parent_dir=parent_dir
+        )
+    except Exception as e:
+        get_or_add_error(item.path, str(e), dataset, subset=parent_dir)
+
+
+
+HANDLERS = {
+    'dataset': add_dataset_scope_item,
+    'timepoint': add_timepoint_scope_item,
+    'attempt': add_attempt_scope_item,
+    'series': add_series_scope_item,
+}
